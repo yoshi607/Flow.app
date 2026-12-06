@@ -85,6 +85,7 @@ export function NotesProvider({
   // 直近にローカル編集した時刻（リアルタイム上書きの誤爆防止）
   const lastEditedAt = useRef<Record<string, number>>({});
   const refreshing = useRef(false);
+  const flushSaveRef = useRef<(id: string) => Promise<void>>(async () => {});
 
   // このメモはローカルを優先すべきか
   // （保存中 or 未保存の差分が残っている or 直近3秒に自分が編集した）。
@@ -179,6 +180,13 @@ export function NotesProvider({
   // DB へ保存（デバウンスされた差分をまとめて）
   const flushSave = useCallback(
     async (id: string) => {
+      // 【重要】同じメモの保存は1本ずつ順に送る。前の保存が終わる前に次を
+      // 送ると、電波が悪いときにサーバーへ届く順が入れ替わり、古い本文が
+      // 後から上書きすることがある。また前の保存が失敗して再キューされると、
+      // 先に成功した新しい本文を古い差分で上書きしてしまう。
+      // 保存中なら何もしない（差分は pendingPatches に残り、終わった直後に
+      // 下の finally から続けて送る）。
+      if (savingIds.current.has(id)) return;
       const patch = pendingPatches.current[id];
       delete pendingPatches.current[id];
       if (!patch || Object.keys(patch).length === 0) return;
@@ -197,10 +205,19 @@ export function NotesProvider({
         // アプリ非表示時の flush で再送する。保存待ちの間により新しい編集が
         // 入っていた場合はそちらを優先してマージする。
         pendingPatches.current[id] = { ...patch, ...pendingPatches.current[id] };
+        return;
+      }
+      // 保存中に新しい編集が入っていて、そのデバウンスがもう終わっている
+      // （＝上の早期 return で見送られた）なら、続けて送る。デバウンス待ちの
+      // ものはタイマー側に任せる。
+      if (pendingPatches.current[id] && !saveTimers.current[id]) {
+        void flushSaveRef.current(id);
       }
     },
     [supabase],
   );
+  // flushSave の中から自分自身を呼ぶための参照（useCallback 内で自分を参照できないため）
+  flushSaveRef.current = flushSave;
 
   // メモのリアルタイム購読（他デバイスの変更を反映）。
   // folders は別チャンネルにする（下）。1つのチャンネルに複数の
@@ -388,13 +405,21 @@ export function NotesProvider({
       void recording_lock_until;
       patchLocal(id, safePatch, touch);
       pendingPatches.current[id] = { ...pendingPatches.current[id], ...safePatch };
-      if (saveTimers.current[id]) clearTimeout(saveTimers.current[id]);
+      if (saveTimers.current[id]) {
+        clearTimeout(saveTimers.current[id]);
+        delete saveTimers.current[id];
+      }
       if (immediate) {
         flushSave(id);
       } else {
         // 入力が落ち着いてから保存。短すぎると書き込みが増え、長すぎると
         // 他端末への同期が遅く感じるためこの値にしている。
-        saveTimers.current[id] = setTimeout(() => flushSave(id), 350);
+        // 発火したらタイマーの記録を消す（flushSave が「デバウンス待ちか」を
+        // これで見分けるため）。
+        saveTimers.current[id] = setTimeout(() => {
+          delete saveTimers.current[id];
+          flushSave(id);
+        }, 350);
       }
     },
     [patchLocal, flushSave],
