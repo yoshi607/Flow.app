@@ -159,6 +159,16 @@ export default function NoteEditor({
   // ネイティブ版が録音中にセットするロック。Web版は読んで従うだけで、
   // このロックを自分で取ることはない（updateNote 側で2カラムは常に除外する）。
   const locked = isNoteLocked(note);
+  // ロックは期限（recording_lock_until）を過ぎたら自然に外れる取り決め。
+  // ネイティブ版が解除を書き込めずに終わった場合（落ちた等）でも、期限の
+  // 時刻に描き直して編集できる状態へ戻す（以前は開き直すまで編集不可のままだった）。
+  const [, setLockTick] = useState(0);
+  useEffect(() => {
+    if (!locked || !note.recording_lock_until) return;
+    const ms = new Date(note.recording_lock_until).getTime() - Date.now();
+    const timer = setTimeout(() => setLockTick((t) => t + 1), Math.max(0, ms) + 50);
+    return () => clearTimeout(timer);
+  }, [locked, note.recording_lock_until]);
   const tags = note.tags ?? [];
 
   // 短期メモの残り日数バッジ。3分割（md かつ全画面でない）では出さず、
@@ -282,32 +292,57 @@ export default function NoteEditor({
   // このエディタインスタンスを再生成せず編集不可へ切り替える。
   // （trashed は本来ここで閉じられるため今までは不要だったが、ロックは
   // 開いたまま切り替わるのでこの effect が要る）
+  //
+  // 編集可に戻すのは「この effect が編集不可にした場合」だけにする。
+  // 手書きの描画モードも editor を編集不可にするため、編集不可かどうかだけで
+  // 判断すると描画モードを壊してしまう。以前は「編集不可でロックもゴミ箱も
+  // 無い＝描画モード」とみなして何もしなかったが、それだとロック解除の瞬間も
+  // 同じ条件に当たり、録音が終わっても開き直すまで編集できなかった。
+  // ゴミ箱のメモは useEditor の時点で編集不可で始まる（editable: !trashed）ので、
+  // その場合も「この理由で編集不可」として扱い、復元したら戻せるようにする。
+  const disabledByLockRef = useRef(trashed);
   useEffect(() => {
     if (!editor) return;
-    // 手書きの描画モード中は編集不可を上書きしない（巻き込まないよう触らない）
-    if (!editor.isEditable && !trashed && !locked) return;
-    // 【重要】第2引数 false を必ず付ける。省略すると Tiptap は "update" を発火し、
-    // onUpdate → updateNote が走って、メモを開いただけで本文が保存され
-    // 編集日時が更新される（一覧の一番上に来てしまう）。
-    editor.setEditable(!trashed && !locked, false);
+    // 【重要】setEditable の第2引数 false を必ず付ける。省略すると Tiptap は
+    // "update" を発火し、onUpdate → updateNote が走って、メモを開いただけで
+    // 本文が保存され編集日時が更新される（一覧の一番上に来てしまう）。
+    if (trashed || locked) {
+      if (editor.isEditable) {
+        editor.setEditable(false, false);
+        disabledByLockRef.current = true;
+      }
+      return;
+    }
+    if (disabledByLockRef.current) {
+      disabledByLockRef.current = false;
+      editor.setEditable(true, false);
+    }
   }, [editor, trashed, locked]);
 
   // リモート（他端末）での本文変更を、開いたままのエディタへ流し込む。
   // 単一ユーザーの複数端末を想定した軽量同期（last-writer-wins）。
+  //
+  // 録音ロック中（locked）は編集不可だが、ネイティブ版が書き込む文字起こしを
+  // 見せるため流し込む。以前は「編集不可なら触らない」だけで判定していたため、
+  // ロック中の本文が画面に入らず、ロック解除後にその古い画面のまま入力すると
+  // 文字起こしを古い本文で上書きしてしまっていた。ロックの付け外しでも
+  // 取り込み直す（解除と本文の更新が別々に届いても取りこぼさない）。
   useEffect(() => {
     if (!editor) return;
     // 手書きの描画モード中はエディタごと編集不可。巻き込まないよう触らない
-    if (!editor.isEditable) return;
-    // この端末で入力中なら上書きしない（操作している端末が勝つ）
-    if (editor.isFocused) return;
+    // （ロック中・ゴミ箱の編集不可とは区別する）
+    if (!editor.isEditable && !locked && !trashed) return;
+    // この端末で入力中なら上書きしない（操作している端末が勝つ）。
+    // ロック中は入力できないので、フォーカスが残っていても取り込む。
+    if (editor.isFocused && !locked) return;
     const incoming = toEditorHtml(note.body);
     // 変化なし／自分の入力のエコーなら何もしない
     if (incoming === editor.getHTML()) return;
     // emitUpdate:false で onUpdate を発火させない（保存のエコーループを防ぐ）
     editor.commands.setContent(incoming, { emitUpdate: false });
-    // note.body の変化だけに反応させる（editor は同一インスタンス）
+    // note.body とロック状態の変化だけに反応させる（editor は同一インスタンス）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [note.body]);
+  }, [note.body, locked]);
 
   // フォーカス中に来て見送ったリモート変更を、離した瞬間に取り込む
   useEffect(() => {
