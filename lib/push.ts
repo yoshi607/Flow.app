@@ -73,26 +73,41 @@ export async function subscribePush(): Promise<void> {
   }
 
   const registration = await navigator.serviceWorker.ready;
-
-  // 既に購読済みならそれを再利用する（サーバー側は upsert なので送り直して良い）
-  const existing = await registration.pushManager.getSubscription();
-  const subscription =
-    existing ??
-    (await registration.pushManager.subscribe({
+  const newSubscription = () =>
+    registration.pushManager.subscribe({
       // 「通知を必ず表示する」約束。false は事実上使えない
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(vapidKey),
-    }));
+    });
 
-  const res = await fetch("/api/push/subscribe", {
+  // 既に購読済みならそれを再利用する（サーバー側は upsert なので送り直して良い）
+  const existing = await registration.pushManager.getSubscription();
+  const subscription = existing ?? (await newSubscription());
+
+  const res = await sendSubscription(subscription);
+  if (res.ok) return;
+
+  // 409 = この宛先は別のアカウントの登録として残っている（同じ端末で以前
+  // 別アカウントを使っていた）。前の持ち主の行は RLS で書き換えられないので、
+  // 端末側で購読を作り直して新しい宛先で登録する。古い宛先は届かなくなり、
+  // 配信時に 404/410 で自動的に消える。
+  if (res.status === 409 && existing) {
+    await existing.unsubscribe();
+    const retry = await sendSubscription(await newSubscription());
+    if (retry.ok) return;
+    const j = await retry.json().catch(() => ({}));
+    throw new Error(j.error || "通知の登録に失敗しました");
+  }
+  const j = await res.json().catch(() => ({}));
+  throw new Error(j.error || "通知の登録に失敗しました");
+}
+
+function sendSubscription(subscription: PushSubscription) {
+  return fetch("/api/push/subscribe", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(subscription.toJSON()),
   });
-  if (!res.ok) {
-    const j = await res.json().catch(() => ({}));
-    throw new Error(j.error || "通知の登録に失敗しました");
-  }
 }
 
 /** 購読を解除する（この端末の宛先をサーバーからも消す） */
@@ -111,6 +126,17 @@ export async function unsubscribePush(): Promise<void> {
   });
 
   await subscription.unsubscribe();
+}
+
+/**
+ * Service Worker が保存したページ（ログイン中の HTML）を消す。ログアウト時に呼ぶ。
+ * 画像や JS などアカウントに依らないキャッシュは残してよいが、どれがどれかを
+ * 見分ける手間に見合わないので、まとめて消す（次回の表示で取り直されるだけ）。
+ */
+export async function clearPageCaches(): Promise<void> {
+  if (typeof caches === "undefined") return;
+  const keys = await caches.keys();
+  await Promise.all(keys.map((key) => caches.delete(key)));
 }
 
 /**

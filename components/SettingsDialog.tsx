@@ -19,6 +19,7 @@ import {
   getSubscription,
   subscribePush,
   unsubscribePush,
+  clearPageCaches,
 } from "@/lib/push";
 import { IconClose } from "./icons";
 
@@ -218,6 +219,15 @@ export default function SettingsDialog({
     : "不明";
 
   async function signOut() {
+    // ログアウトの前に、この端末に残る「前のアカウントの名残り」を片づける。
+    // ・通知の登録：残すと、ログアウト後もこの端末へ前のアカウントの
+    //   メモ名入りの通知が届き続ける。別アカウントで通知をオンにすることもできない
+    //   （同じ宛先の行が前のアカウントのものとして残り、RLS に弾かれる）
+    // ・保存されたページ（Service Worker のキャッシュ）：メモ一覧入りの HTML が
+    //   残り、電波が悪いときに次の人へ前のアカウントの画面を見せてしまう
+    // どちらも失敗してもログアウト自体は続ける（ベストエフォート）。
+    await unsubscribePush().catch(() => {});
+    await clearPageCaches().catch(() => {});
     await supabase.auth.signOut();
     router.push("/login");
     router.refresh();

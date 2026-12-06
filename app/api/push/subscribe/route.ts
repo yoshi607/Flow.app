@@ -34,8 +34,11 @@ export async function POST(request: Request) {
   const supabase = createClient();
 
   // 同じ端末で再登録された場合に行が増えないよう endpoint で upsert する。
-  // user_id も更新するので、同じ端末を別アカウントで使い直した場合も
-  // 宛先が新しい持ち主へ移る（前の持ち主宛には飛ばない）。
+  // ※ 同じ endpoint の行が「別のアカウント」のものとして残っている場合、
+  //   その行は RLS で書き換えられず、upsert はエラー（42501）になる。
+  //   以前のコメントは「宛先が新しい持ち主へ移る」としていたが、実際は移らない。
+  //   その場合は 409 を返し、ブラウザ側で購読を作り直して別の宛先で登録させる
+  //   （lib/push.ts の subscribePush）。
   const { error } = await supabase
     .from("push_subscriptions")
     .upsert(
@@ -43,6 +46,12 @@ export async function POST(request: Request) {
       { onConflict: "endpoint" },
     );
 
+  if (error?.code === "42501") {
+    return NextResponse.json(
+      { error: "この端末の通知は別のアカウントで登録されています" },
+      { status: 409 },
+    );
+  }
   if (error) {
     return NextResponse.json(
       { error: `通知の登録に失敗しました: ${error.message}` },
